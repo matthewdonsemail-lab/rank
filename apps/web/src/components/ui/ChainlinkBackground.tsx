@@ -48,6 +48,13 @@ const CHAIN_COLOR = "#2A8CFF";
 const CHAIN_SHADOW_COLOR = "#154680";
 
 /**
+ * Inverted-hull outline widths, shared by the tether rings and the handsets
+ * so both read as one set: wide dark band outside, narrow light core inside.
+ */
+export const OUTLINE_BAND_WIDTH = 0.25;
+export const OUTLINE_CORE_WIDTH = 0.1;
+
+/**
  * How much of the viewport height the whole chain occupies.
  *
  * The fit follows the chain's total length rather than one link, so the spacing
@@ -180,7 +187,7 @@ const CONSTRAINT_ITERATIONS = 16;
  * keeps enough momentum for a swing to actually carry. Gravity and damping pull
  * against each other, so raising one usually means easing the other.
  */
-const DAMPING = 0.985;
+const DAMPING = 0.996;
 const MAX_STEP = 1 / 30;
 
 /** Grabbing: how close a link must be to the cursor to be picked up, as a
@@ -218,6 +225,12 @@ const SPEED_LIMIT = 2;
  * at normal speeds and only binds on violent flicks.
  */
 const HELD_LIMIT = 1.5;
+/**
+ * How fast a pinned tail may chase its pin, in rest lengths per second.
+ * Per-second (not per-frame like a held link) so the yellow tracks the grip
+ * at rope speed instead of snapping to the cursor.
+ */
+const PIN_TRAVEL_RATE = 60;
 
 /**
  * Fraction of the chain's own length that counts as a full pull.
@@ -241,12 +254,17 @@ const FULL_PULL = 0.4;
  *
  * The per-iteration fraction is scaled by dt squared, so the value is a
  * stiffness in the same units as GRAVITY rather than a raw blend factor.
+ *
+ * Kept soft on purpose: the whole point of the spring is visible give. A stiff
+ * value converges within one frame and the chain reads as a rigid rod that can
+ * only swing, never elongate — pulls then yank the tail to max span instead of
+ * stretching the rings.
  */
-const STRETCH_SPRING = 220;
+const STRETCH_SPRING = 800;
 
 /** Extra multiplier on the spring, for tuning the pull back without touching
  * how far the chain can be stretched. */
-const STRETCH_DAMPING = 1;
+const STRETCH_DAMPING = 2.0;
 
 /**
  * Largest angle a link may deviate from dead straight, at each joint.
@@ -494,10 +512,12 @@ function dragAnchorNeighbor(
 /**
  * Absolute limit on stretch, as a multiple of the rest length.
  *
- * A backstop only, sitting well beyond what the spring allows, so a violent flick
- * cannot run a link out to infinity in a single frame.
+ * A backstop only, sitting beyond the spring's working range, so a violent
+ * flick cannot run a link out to infinity in a single frame. Set wide so hard
+ * pulls visibly elongate — accepting that at full stretch the thread opens
+ * up, which is the trade for dramatic elasticity with rigid rings.
  */
-const MAX_STRETCH = 1.35;
+export const MAX_STRETCH = 3;
 
 /**
  * Pointer state shared between the wrapper element and the simulation.
@@ -689,7 +709,7 @@ export interface TetherMetrics {
   reachWorld: number;
   /** Tail link position in world units, refreshed every frame. */
   tailWorld: THREE.Vector3;
-  /** Yellow clasp position in world units, refreshed every frame. */
+  /** Yellow clasp position in world units, refreshed every frame. Falls back to the tail link when no knob is drawn. */
   knobWorld: THREE.Vector3;
   /** Deepest body contact normal (surface to link), world units. */
   contactNormal: THREE.Vector3;
@@ -698,6 +718,7 @@ export interface TetherMetrics {
 }
 
 const scratchPin = new THREE.Vector3();
+const scratchFitPos = new THREE.Vector3();
 const scratchClamp = new THREE.Vector3();
 const scratchSeg = new THREE.Vector3();
 const scratchClosest = new THREE.Vector3();
@@ -723,6 +744,7 @@ export function Chain({
   beadIterations,
   metricsRef,
   tailKnobColor,
+  outlined,
 }: {
   modelUrl: string;
   color: string;
@@ -800,8 +822,15 @@ export function Chain({
    * whatever the tail is chained to.
    */
   tailKnobColor?: string;
+  /**
+   * Inverted-hull outlines on every link — a wide dark band with a narrow
+   * light core inside it, drawn from the inside and pushed past the surface,
+   * exactly like the handset outlines. Children of the link meshes, so they
+   * ride position and orientation for free. Off by default (the hero's look
+   * comes from its post pass instead).
+   */
+  outlined?: boolean;
 }) {
-  const { width, height } = useThree((state) => state.viewport);
   const rig = useChainRig(modelUrl, color, opacity, linkCount);
   const initialised = useRef(false);
   const anchorAngleRef = useRef(0);
@@ -844,6 +873,56 @@ export function Chain({
     };
   }, [rig, tailKnobColor]);
 
+
+  // Inverted-hull outlines, matching the handsets: each link drawn twice more
+  // from the inside, pushed out past the surface — wide dark band outside,
+  // narrow light core inside. Scaled about the geometry's own centre (not the
+  // vertex normals, which would split a hard-edged model apart at the
+  // creases), sharing one geometry and two materials across all links.
+  useEffect(() => {
+    if (!outlined) return undefined;
+    const first = rig.links[0];
+    if (!first) return undefined;
+    const geometry = first.mesh.geometry;
+    geometry.computeBoundingBox();
+    const center = new THREE.Vector3();
+    geometry.boundingBox?.getCenter(center);
+    const band = new THREE.MeshBasicMaterial({ color: "#0A0A0C", side: THREE.BackSide });
+    const core = new THREE.MeshBasicMaterial({ color: "#FFFFFF", side: THREE.BackSide });
+    const shells: THREE.Object3D[] = [];
+    // Uniform layers, not per-link interleave: every black band resolves on
+    // layer 1 first, then every white core composites over on layer 2 — so
+    // overlapping shells read as one outline instead of fighting per link.
+    for (const link of rig.links) {
+      for (const [material, width, order] of [
+        [band, OUTLINE_BAND_WIDTH, 1],
+        [core, OUTLINE_CORE_WIDTH, 2],
+      ] as const) {
+        const pivot = new THREE.Group();
+        pivot.position.copy(center);
+        const scaler = new THREE.Group();
+        scaler.scale.setScalar(1 + width);
+        const restore = new THREE.Group();
+        restore.position.copy(center).negate();
+        const shell = new THREE.Mesh(geometry, material);
+        shell.castShadow = false;
+        shell.receiveShadow = false;
+        shell.renderOrder = order;
+        restore.add(shell);
+        scaler.add(restore);
+        pivot.add(scaler);
+        link.mesh.add(pivot);
+        shells.push(pivot);
+      }
+    }
+    return () => {
+      for (const pivot of shells) pivot.parent?.remove(pivot);
+      band.dispose();
+      core.dispose();
+    };
+  }, [rig, outlined]);
+
+
   // Per-copy finish: halftone styling and shadow casting on this rig's own
   // shared material. Idempotent — the patcher no-ops on a second call.
   useEffect(() => {
@@ -854,9 +933,9 @@ export function Chain({
       }
       if (dithered) {
         applyClayDither(link.mesh.material as THREE.Material, {
-          solidColor: "#2A8CFF",
-          shadeColor: "#154680",
-          cellSize: 4,
+          solidColor: "#154680",
+          shadeColor: "#2A8CFF",
+          cellSize: 3,
           blackPoint: 0.32,
           whitePoint: 1,
         });
@@ -893,19 +972,16 @@ export function Chain({
     };
   }, [gl, trackPointer, pointer]);
 
-  // Fit the whole chain to the viewport height, so link spacing stays correct
-  // whatever the link count. Fitting one link instead would grow a long chain
-  // off screen and shrink a short one into a clump.
-  const groupScale = useMemo(() => {
-    const raw = (CHAIN_HEIGHT_RATIO * height) / Math.max(rig.length, 1e-6);
-    return Math.min(Math.max(raw, 1e-4), 1e4) * scale;
-  }, [height, rig.length, scale]);
-
+  // Fit the whole chain from the live camera, every frame — never memoized.
+  // A memo reads the viewport before the room camera applies its framing
+  // (wrong fov → giant rings until the next resize recomputes it). Fitting
+  // per frame at the group's own depth is correct on frame one, on resize,
+  // and if the camera ever moves. Fitting one link instead would grow a long
+  // chain off screen and shrink a short one into a clump.
+  //
+  // groupScale, the anchor and gravity all derive from it, so they live in
+  // the frame loop too.
   const localRest = rig.rest;
-  const anchorX = anchorOverride ? anchorOverride[0] : ((ANCHOR_X_RATIO * width) / 2 + offset[0]) / groupScale;
-  const anchorY = anchorOverride ? anchorOverride[1] : (height / 2 / groupScale + offset[1] / groupScale);
-  const anchorZ = anchorOverride ? anchorOverride[2] : (offset[2] / groupScale);
-  const localGravity = GRAVITY / groupScale;
 
   useFrame((state, delta) => {
     const group = groupRef.current;
@@ -933,6 +1009,27 @@ export function Chain({
 
     const dt = Math.min(delta, MAX_STEP);
 
+    // Per-frame fit at the group's own depth (see the note above).
+    const perspCam = state.camera as THREE.PerspectiveCamera;
+    group.getWorldPosition(scratchFitPos);
+    const fitHeight =
+      2 *
+      Math.max(perspCam.position.distanceTo(scratchFitPos), 1e-3) *
+      Math.tan(THREE.MathUtils.degToRad(perspCam.fov * 0.5));
+    const fitWidth = (fitHeight * state.size.width) / Math.max(state.size.height, 1);
+    const groupScale =
+      Math.min(Math.max((CHAIN_HEIGHT_RATIO * fitHeight) / Math.max(rig.length, 1e-6), 1e-4), 1e4) *
+      scale;
+
+    const anchorX = anchorOverride
+      ? anchorOverride[0]
+      : ((ANCHOR_X_RATIO * fitWidth) / 2 + offset[0]) / groupScale;
+    const anchorY = anchorOverride
+      ? anchorOverride[1]
+      : (fitHeight / 2 / groupScale + offset[1] / groupScale);
+    const anchorZ = anchorOverride ? anchorOverride[2] : offset[2] / groupScale;
+    const localGravity = GRAVITY / groupScale;
+
     // The pinned link spins in place about the screen axis at a constant rate.
     // Accumulated from clamped dt rather than wall time, so a hitch cannot jump
     // it forward.
@@ -941,12 +1038,12 @@ export function Chain({
 
     // Pointer position on the z = 0 plane, in local units.
     scratchPointerWorld.set(
-      (pointer.x * width) / 2 / groupScale,
-      (pointer.y * height) / 2 / groupScale,
+      (pointer.x * fitWidth) / 2 / groupScale,
+      (pointer.y * fitHeight) / 2 / groupScale,
       anchorZ,
     );
-    pointer.deltaX = (pointer.x - pointer.lastX) * width / 2 / groupScale;
-    pointer.deltaY = (pointer.y - pointer.lastY) * height / 2 / groupScale;
+    pointer.deltaX = (pointer.x - pointer.lastX) * fitWidth / 2 / groupScale;
+    pointer.deltaY = (pointer.y - pointer.lastY) * fitHeight / 2 / groupScale;
     pointer.lastX = pointer.x;
     pointer.lastY = pointer.y;
 
@@ -1221,7 +1318,7 @@ export function Chain({
       if (tailPinLiveRef.current) {
         scratchDelta.copy(scratchPin).sub(tailPinLocalRef.current);
         const travel = scratchDelta.length();
-        const maxTravel = localRest * HELD_LIMIT;
+        const maxTravel = localRest * PIN_TRAVEL_RATE * dt;
         if (travel > maxTravel) {
           scratchPin.copy(tailPinLocalRef.current).addScaledVector(scratchDelta, maxTravel / travel);
         }
@@ -1278,7 +1375,7 @@ export function Chain({
           coverage: Number(worst.toFixed(2)),
           groupScale: Number(groupScale.toFixed(4)),
           outer: Number(rig.outer.toFixed(2)),
-          viewportHeight: Number(height.toFixed(2)),
+          viewportHeight: Number(fitHeight.toFixed(2)),
           pressed: pointer.down,
         });
       }
@@ -1357,6 +1454,9 @@ export function Chain({
       group.localToWorld(metrics.tailWorld);
       if (knobRef.current) {
         knobRef.current.getWorldPosition(metrics.knobWorld);
+      } else {
+        // No clasp knob: the assembly tracks the tail link itself.
+        metrics.knobWorld.copy(metrics.tailWorld);
       }
       metrics.contactNormal.copy(contactNormalRef.current);
       metrics.contactDepth = contactDepthRef.current;

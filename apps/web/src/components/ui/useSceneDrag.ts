@@ -33,6 +33,8 @@ export interface DragMove {
   released: boolean;
   /** World-space grab point, present on the latch event only. */
   point?: THREE.Vector3;
+  /** World-space surface normal at the grab point, latch event only. */
+  normal?: THREE.Vector3;
 }
 
 const scratchNdc = new THREE.Vector2();
@@ -103,9 +105,13 @@ export function useSceneDrag(records: DragRecord[], onMove?: (move: DragMove) =>
         canvas.dataset.cursor = "grabbing";
         canvas.setPointerCapture(event.pointerId);
         movedAt.current = performance.now();
-        // Report the latch with zero velocity and the grab point, so the owner
-        // can anchor anything hanging off the object to where it was taken.
-        onMoveRef.current?.({ record, velocity: scratchDelta.set(0, 0, 0), released: false, point: hit.point.clone() });
+        // Report the latch with zero velocity, the grab point and its surface
+        // normal, so the owner can hang anything off the touch point itself —
+        // lifted off the surface rather than buried in it.
+        const normal = hit.face
+          ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld)
+          : undefined;
+        onMoveRef.current?.({ record, velocity: scratchDelta.set(0, 0, 0), released: false, point: hit.point.clone(), normal });
         return;
       }
     };

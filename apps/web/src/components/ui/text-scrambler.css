@@ -237,3 +237,14 @@
     display: none;
   }
 }
+
+/*
+ * Left-anchored variant for headings that sit in a left column rather than
+ * centred hero layouts. Later in the file so it wins over the base rule at
+ * equal specificity.
+ */
+.text-scrambler.clay-heading {
+  text-align: left;
+  text-wrap: pretty;
+  font-size: clamp(3.5rem, 9vw, 9rem);
+}
