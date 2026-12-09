@@ -108,6 +108,12 @@ export interface SceneCanvasProps {
   /** Clear colour, and the colour the area is painted behind the canvas. */
   background?: string;
   /**
+   * Clears to nothing instead of a colour, so whatever is behind the area on
+   * the page (a dithered wave field, say) shows through around the geometry.
+   * `background` is ignored while this is on.
+   */
+  transparent?: boolean;
+  /**
    * How the area's edges are drawn.
    *
    * Flush by default, which means the canvas is a plain rectangle whose colour
@@ -183,6 +189,7 @@ export function SceneCanvas({
   className = "h-full w-full",
   label,
   background = PAGE_COLOR,
+  transparent = false,
   shape = "flush",
   cameraPosition = [0, 1.5, 3.5],
   cameraTarget,
@@ -206,7 +213,7 @@ export function SceneCanvas({
       shadows
       dpr={[1, 2]}
       camera={{ position: cameraPosition, fov: horizontalFov }}
-      gl={{ antialias: true, alpha: false, powerPreference: "low-power" }}
+      gl={{ antialias: true, alpha: transparent, powerPreference: "low-power" }}
       // Absolutely filling the area rather than sizing itself from a percentage
       // chain. R3F lays its canvas out at whatever height it measures, and a
       // canvas element takes its CSS size from its own width/height attributes —
@@ -223,7 +230,7 @@ export function SceneCanvas({
         gl.toneMappingExposure = 1;
       }}
     >
-      <color attach="background" args={[background]} />
+      {!transparent && <color attach="background" args={[background]} />}
       <ClayLights />
       <SceneCamera framing={framingRef} tune={tune} onChange={handleChange} sway={sway} />
       {/* A scene that loads a model suspends; the lights outside the boundary stay
@@ -240,7 +247,7 @@ export function SceneCanvas({
       // scrolling into view and the context being created, and if the two
       // disagreed that hand-off would be the seam instead.
       className={`relative ${className}`}
-      style={{ backgroundColor: background }}
+      style={{ backgroundColor: transparent ? "transparent" : background }}
       role={label ? "img" : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}

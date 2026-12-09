@@ -4,8 +4,9 @@
  * Tool names come from the shared capability registry, and every advertised tool
  * is also implemented here, so an unimplemented tool is impossible to expose.
  */
-import { Server } from "@modelcontextprotocol/server";
-import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { loadWorkspace, asRegistry, resolveRepoRoot } from "../../../rank-core/src/workspace/index.ts";
 import { toolDefinitions } from "./helpers/tool-definitions.ts";
 import { TOOLS, toolByName } from "./tools.ts";
@@ -26,7 +27,7 @@ export function createServer(context: ToolImplementationContext): Server {
     { capabilities: { tools: {} } },
   );
 
-  server.setRequestHandler("tools/list", async () => ({
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: advertised.map((definition) => ({
       name: definition.name,
       description: definition.description,
@@ -34,7 +35,7 @@ export function createServer(context: ToolImplementationContext): Server {
     })),
   }));
 
-  server.setRequestHandler("tools/call", async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const name = request.params.name;
     const tool = toolByName(name);
     if (!tool) {
@@ -49,20 +50,8 @@ export function createServer(context: ToolImplementationContext): Server {
       };
     }
     try {
-      const result = await tool.run((request.params.arguments ?? {}) as Record<string, unknown>, context);
-      if (typeof result === "string") {
-        return { content: [{ type: "text" as const, text: result }] };
-      }
-      // structuredContent travels beside the prose, never instead of it: an
-      // agent reads fields, a human reads text, and neither depends on the
-      // other being parsed.
-      if (result.structured === undefined) {
-        return { content: [{ type: "text" as const, text: result.text }] };
-      }
-      return {
-        content: [{ type: "text" as const, text: result.text }],
-        structuredContent: result.structured,
-      };
+      const text = await tool.run((request.params.arguments ?? {}) as Record<string, unknown>, context);
+      return { content: [{ type: "text" as const, text }] };
     } catch (error) {
       return {
         isError: true,

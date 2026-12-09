@@ -29,9 +29,7 @@
  * Either way the token is validated against the linked deployment before
  * anything is written, and never printed in full.
  */
-import { spinner } from "@clack/prompts";
 import { spawn } from "node:child_process";
-import { styleText } from "node:util";
 import http from "node:http";
 import {
   BASE64URL_RE,
@@ -39,8 +37,6 @@ import {
   generateCodeVerifier,
   generateState,
   validateSessionToken,
-  formatTokenIdentity,
-  summarizeTokenIdentity,
 } from "../../../../rank-core/src/auth/index.ts";
 import { maskSecret } from "../../../../rank-core/src/env/index.ts";
 import { loadRankHome, normalizeDeploymentUrl, removeSession, saveSession } from "../../../../rank-core/src/rank-home/index.ts";
@@ -54,15 +50,8 @@ export const LOGOUT_USAGE = "Usage: rank logout [--deployment <url>] [--json]";
 export const WHOAMI_USAGE = "Usage: rank whoami [--deployment <url>] [--json]";
 
 const ENV_VAR_NAME = "RANK_AUTH_TOKEN";
-// Canonical production origin. `rank.listeningkit.com` is the real domain and
-// the only one whose Clerk redirect URIs are meant to be registered; the
-// rank-web-gray.vercel.app alias remains reachable for existing sessions.
-// Overridable per run with --web-url, RANK_WEB_URL, or .rank/config.json.
-const DEFAULT_WEB_URL = "https://rank.listeningkit.com";
-// A rejected token is answered 401 with the listener still open, and the fix
-// is for the visitor to sign in again — so the window has to outlast a Clerk
-// round trip, not just a single page load.
-const EXCHANGE_TIMEOUT_MS = 300_000;
+const DEFAULT_WEB_URL = "https://rank-web-gray.vercel.app";
+const EXCHANGE_TIMEOUT_MS = 120_000;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TOKEN_LENGTH = 8192;
 
@@ -177,18 +166,11 @@ export type ExchangeResult =
  * One-shot loopback exchange server. Accepts a single valid POST to
  * /exchange and then stops serving; a timeout resolves the pending result as
  * `timed out`. Binds 127.0.0.1 only.
- *
- * `verifyToken` runs before the server answers `ok`, so a success the browser
- * renders as "Authorized" means the deployment actually accepted the session
- * — not merely that a well-formed POST arrived. A rejected token answers 401
- * and leaves the listener running, so the page can retry once the visitor has
- * signed in again.
  */
 export function runExchangeServer(options: {
   state: string;
   challenge: string;
   timeoutMs?: number;
-  verifyToken?: (token: string) => Promise<string | undefined>;
 }): {
   url: Promise<string>;
   result: Promise<ExchangeResult>;
@@ -305,29 +287,8 @@ const send = (status: number, body: string, type: string) => {
           return;
         }
         const { code, token } = payload as ExchangeRequest;
-        const settle = (outcome: { ok: true } | { ok: false; error: string }) => {
-          if (finished) return;
-          if (outcome.ok) {
-            send(200, JSON.stringify({ ok: true }), "application/json");
-            finish({ ok: true, code, token });
-          } else {
-            // Not terminal: the listener stays up so a retry with a fresh
-            // session can still land.
-            send(401, JSON.stringify({ ok: false, error: outcome.error }), "application/json");
-          }
-        };
-        if (!options.verifyToken) {
-          settle({ ok: true });
-          return;
-        }
-        void options.verifyToken(token).then(
-          (rejection) => settle(rejection ? { ok: false, error: rejection } : { ok: true }),
-          (error: unknown) =>
-            settle({
-              ok: false,
-              error: `Could not verify the session token: ${error instanceof Error ? error.message : String(error)}`,
-            }),
-        );
+        send(200, JSON.stringify({ ok: true }), "application/json");
+        finish({ ok: true, code, token });
       });
       req.on("error", () => undefined);
     });
@@ -347,13 +308,9 @@ const send = (status: number, body: string, type: string) => {
 export const loginDeps: {
   openBrowser: (url: string) => { ok: boolean; error?: string };
   timeoutMs: number;
-  stdoutIsTTY: () => boolean;
-  createWaitIndicator: (options: { json: boolean; write: (line: string) => void }) => WaitIndicator;
 } = {
   openBrowser: openBrowserDefault,
   timeoutMs: EXCHANGE_TIMEOUT_MS,
-  stdoutIsTTY: () => Boolean(process.stdout?.isTTY),
-  createWaitIndicator: createWaitIndicatorDefault,
 };
 
 /** Transport seam for tests: replace with a stub to skip the network. */
@@ -363,94 +320,14 @@ export const loginValidateDeps: {
   validate: validateSessionToken,
 };
 
-// ---------------------------------------------------------------------------
-// Wait indicator
-// ---------------------------------------------------------------------------
-
-/**
- * The live "waiting for the browser" affordance. Every method must be safe to
- * call on a no-op, because the wait has four exits (success, rejection,
- * timeout, throw) and a missed `stop` leaves a stranded frame on the terminal.
- */
-export interface WaitIndicator {
-  start(message: string): void;
-  message(message: string): void;
-  succeed(message: string): void;
-  fail(message: string): void;
-}
-
-const WAIT_MESSAGE = "Waiting for sign-in to complete…";
-
-/**
- * Brand blue, matching the #2A8CFF the web auth screens use, so the terminal
- * and the browser read as one surface.
- */
-const ACCENT = "blue";
-
-/**
- * A dot spinner while we block on the loopback exchange.
- *
- * It degrades to the single static line it has always printed whenever an
- * animated line would be wrong: `--json`, because the report has to stay
- * parseable, and a non-TTY stdout, because CI logs and pipes collect the
- * frames into noise. `styleText` drops the colour on its own when the stream
- * has no colour support, and clack's frames fall back to ASCII when the
- * terminal cannot render the geometric ones.
- */
-function createWaitIndicatorDefault(options: { json: boolean; write: (line: string) => void }): WaitIndicator {
-  if (options.json) {
-    // The machine report owns stdout; even one static line would make the
-    // whole report unparseable. Progress still lands in the step objects.
-    return {
-      start: () => undefined,
-      message: () => undefined,
-      succeed: () => undefined,
-      fail: () => undefined,
-    };
-  }
-  if (!loginDeps.stdoutIsTTY()) {
-    return {
-      start: (message) => options.write(message),
-      // The static line is already on screen; repeating it per state change
-      // would just duplicate it.
-      message: () => undefined,
-      succeed: () => undefined,
-      fail: () => undefined,
-    };
-  }  const active = spinner({
-    indicator: "dots",
-    output: process.stdout,
-    styleFrame: (frame) => styleText(ACCENT, frame),
-  });
-  // An empty message resolves the frame without printing a line, because the
-  // caller already reports the outcome in its own words. A non-empty one is
-  // used when the wait itself is the news.
-  const settle = (message: string, method: "stop" | "error") => {
-    if (message === "") active.clear();
-    else active[method](message);
-  };
-  return {
-    start: (message) => active.start(styleText(ACCENT, message)),
-    message: (message) => active.message(styleText(ACCENT, message)),
-    succeed: (message) => settle(message, "stop"),
-    fail: (message) => settle(message, "error"),
-  };
-}
-
 function openBrowserDefault(url: string): { ok: boolean; error?: string } {
   try {
     const platform = process.platform;
     let command: string;
     let args: string[];
     if (platform === "win32") {
-      // NOT `cmd /c start`: cmd re-parses the joined command line and `&` is
-      // its statement separator, so the authorize URL was truncated at the
-      // first `&` and the browser opened a query carrying only `state` — the
-      // CLI then sat waiting for an exchange the page could never make.
-      // rundll32 takes the URL as a discrete argv entry, so nothing
-      // re-interprets it.
-      command = "rundll32.exe";
-      args = ["url.dll,FileProtocolHandler", url];
+      command = "cmd";
+      args = ["/c", "start", "", url];
     } else if (platform === "darwin") {
       command = "open";
       args = [url];
@@ -523,18 +400,6 @@ export async function runLogin(context: CommandContext, argv: string[]): Promise
   let authToken: string;
   let source: "browser" | "paste";
 
-  // One indicator for the whole wait, settled exactly once. The exchange has
-  // four exits and three of them are past this point (validation failure,
-  // storage failure, success), so the settle is guarded rather than trusted.
-  const wait = loginDeps.createWaitIndicator({ json, write: context.out });
-  let waiting = false;
-  const settleWait = (ok: boolean, message = "") => {
-    if (!waiting) return;
-    waiting = false;
-    if (ok) wait.succeed(message);
-    else wait.fail(message);
-  };
-
   if (token) {
     authToken = token;
     source = "paste";
@@ -545,26 +410,7 @@ export async function runLogin(context: CommandContext, argv: string[]): Promise
     const challenge = codeChallengeForVerifier(verifier);
     const state = generateState();
 
-    const exchange = runExchangeServer({
-      state,
-      challenge,
-      timeoutMs: loginDeps.timeoutMs,
-      // Prove the token against the deployment *before* the browser is told
-      // "Authorized". Validating afterwards (see below) left the page
-      // claiming success while the CLI died with NoAuthProvider.
-      verifyToken: async (candidate) => {
-        const outcome = await loginValidateDeps.validate({ deploymentUrl: deployment, authToken: candidate });
-        if (outcome.ok) return undefined;
-        if (outcome.error.kind !== "auth") return outcome.error.message;
-        // Append only the routing claims, never the token: iss and aud name
-        // which instance minted the token and which audience it targets, which
-        // is precisely what a NoAuthProvider mismatch turns on. A common cause
-        // is a page that sent the default session token (aud=<clerk-domain>)
-        // instead of the `convex` template one (aud=convex).
-        const who = formatTokenIdentity(summarizeTokenIdentity(candidate));
-        return `The deployment rejected this session${who}. It accepts the "convex" JWT template — sign in again, then retry; rank login is still waiting.`;
-      },
-    });
+    const exchange = runExchangeServer({ state, challenge, timeoutMs: loginDeps.timeoutMs });
     let exchangeUrl: string;
     try {
       exchangeUrl = `${await exchange.url}/exchange`;
@@ -575,23 +421,16 @@ export async function runLogin(context: CommandContext, argv: string[]): Promise
     }
     const authorize = buildAuthorizeUrl(webUrl, state, challenge, exchangeUrl);
     try {
-      // In --json mode stdout must stay parseable: the machine report owns it
-      // and these human lines go to stderr, matching the evaluate contract.
-      const say = json ? context.err : context.out;
-      say(`Opening browser: ${authorize}`);
+      context.out(`Opening browser: ${authorize}`);
       const opened = loginDeps.openBrowser(authorize);
       if (json) context.out(JSON.stringify({ step: "browser", ok: opened.ok, url: authorize }, null, 2));
       if (!opened.ok) {
-        say(`Could not open a browser automatically${opened.error ? ` (${opened.error})` : ""}. Open this URL manually: ${authorize}`);
+        context.out(`Could not open a browser automatically${opened.error ? ` (${opened.error})` : ""}. Open this URL manually: ${authorize}`);
       }
-      wait.start(WAIT_MESSAGE);
-      waiting = true;
+      context.out("Waiting for sign-in to complete…");
 
       const outcome = await exchange.result;
       if (!outcome.ok) {
-        // Settle before the failure is reported, or the terminal keeps a
-        // spinning frame above the error text.
-        settleWait(false);
         if (json) context.out(JSON.stringify({ step: "exchange", ok: false, error: outcome.error }, null, 2));
         return fail(
           context,
@@ -604,10 +443,6 @@ export async function runLogin(context: CommandContext, argv: string[]): Promise
       }
       authToken = outcome.token;
       source = "browser";
-    } catch (error) {
-      // A throw here still has to clear the frame.
-      settleWait(false);
-      throw error;
     } finally {
       exchange.close();
     }
@@ -619,7 +454,6 @@ export async function runLogin(context: CommandContext, argv: string[]): Promise
       validation.error.kind === "auth"
         ? "The deployment rejected the session token. Sign in again and re-run rank login."
         : validation.error.message;
-    settleWait(false);
     if (json) context.out(JSON.stringify({ step: "validate", ok: false, kind: validation.error.kind }, null, 2));
     return fail(context, json, "login", message);
   }
@@ -634,11 +468,8 @@ export async function runLogin(context: CommandContext, argv: string[]): Promise
     stored = result.record;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    settleWait(false);
     return fail(context, json, "login", `Could not store the session in .rank/: ${message}`);
   }
-
-  settleWait(true);
 
   const report: JsonReport = {
     ok: true,

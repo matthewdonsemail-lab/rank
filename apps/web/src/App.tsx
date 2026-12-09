@@ -2,7 +2,6 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { ClayRoomSection } from "./landing/ClayRoomSection";
 import { Header, type HeaderItem } from "./landing/Header";
 import { Hero } from "./landing/hero";
-import { MessagingPlatform } from "./landing/MessagingPlatform";
 import { SignInRoute, SignUpRoute } from "./pages/auth";
 import { OAuthCallbackRoute, OAuthCallbackSignUpRoute } from "./pages/oauth-callback";
 import { CliLoginPage } from "./pages/cli";
@@ -36,11 +35,6 @@ function Landing({ authEnabled, isSignedIn }: Required<Pick<AppProps, "authEnabl
       />
       <Hero />
       <ClayRoomSection />
-      <div className="rounded-sm bg-[#f8f8f8] p-8">
-        <div className="rounded-sm bg-yellow-200 p-6">
-          <MessagingPlatform />
-        </div>
-      </div>
     </div>
   );
 }
